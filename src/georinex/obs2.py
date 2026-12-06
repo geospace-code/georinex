@@ -300,8 +300,6 @@ def obsheader2(
         pass
 
     hdr["Nobs"] = Nobs
-    # 5 observations per line (incorporating LLI, SSI)
-    hdr["Nl_sv"] = ceil(hdr["Nobs"] / 5)
     # %% list with receiver location in x,y,z cartesian ECEF (OPTIONAL)
     try:
         hdr["position"] = [float(j) for j in hdr["APPROX POSITION XYZ"].split()]
@@ -333,6 +331,10 @@ def obsheader2(
         hdr["fields"] = np.array(hdr["fields"])[ind].tolist()
     except KeyError:
         pass
+
+    # 5 observations per line (incorporating LLI, SSI).
+    # After the Nobs correction above: a wrong declared count must not misalign the records.
+    hdr["Nl_sv"] = ceil(hdr["Nobs"] / 5)
 
     hdr["Nobsused"] = hdr["Nobs"]
     if useindicators:

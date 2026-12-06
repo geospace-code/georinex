@@ -270,3 +270,26 @@ def test_wrong_header_count():
     S2 = obs["S2"].dropna(dim="sv", how="all")
 
     assert S2.sel(sv="G31").item() == approx(63.0)
+
+
+@pytest.mark.parametrize("useindicators", (False, True))
+def test_wrong_header_count_lines(tmp_path, useindicators):
+    """
+    declared count of OBS2 types needs fewer lines per satellite than the listed types:
+    5 declared => 1 line, 7 listed => 2 lines. The listed types must decide.
+    """
+    fn = ir.files(f"{__package__}.data") / "demo.10o"
+    lines = fn.read_text().splitlines(keepends=True)
+    for i, ln in enumerate(lines):
+        if "# / TYPES OF OBSERV" in ln:
+            assert ln.startswith("     7")
+            lines[i] = "     5" + ln[6:]
+            break
+    bad = tmp_path / "declared_fewer.10o"
+    bad.write_text("".join(lines))
+
+    truth = gr.load(fn, useindicators=useindicators)
+    obs = gr.load(bad, useindicators=useindicators)
+
+    assert obs.C1.sel(sv="G07").values == approx([22227666.76, 25342359.37])
+    assert obs.equals(truth)
