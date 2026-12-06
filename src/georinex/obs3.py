@@ -12,7 +12,12 @@ except ImportError:
     ecef2geodetic = None
 #
 from .rio import opener, rinexinfo
-from .common import determine_time_system, check_time_interval, check_unique_times
+from .common import (
+    determine_time_system,
+    check_time_interval,
+    check_unique_times,
+    parse_obs_records,
+)
 
 """https://github.com/mvglasow/satstat/wiki/NMEA-IDs"""
 
@@ -215,9 +220,6 @@ def obstime3(fn: T.TextIO | Path, verbose: bool = False):
     return times
 
 
-FIELD_WIDTH = 16  # F14.3 observation + I1 LLI + I1 SSI, RINEX 3 Table A3
-
-
 def _assemble(
     lines: list[str],
     times: list[datetime],
@@ -243,7 +245,7 @@ def _assemble(
     syschar = np.array([s[:1] for s in svs])
 
     ncol = max([hdr["Fmax"]] + [len(f) for f in hdr["fields"].values()])
-    vals, lli, ssi = _parse_records(lines, ncol)
+    vals, lli, ssi = parse_obs_records(lines, ncol)
 
     shape = (len(utimes), len(usvs))
     out: dict[str, np.ndarray] = {}
@@ -281,37 +283,6 @@ def _field_columns(ind: T.Any, nfields: int) -> list[int]:
     if isinstance(ind, slice):
         return list(range(nfields))
     return np.flatnonzero(np.asarray(ind)[::3]).tolist()[:nfields]
-
-
-def _parse_records(lines: list[str], ncol: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """
-    parse fixed-width observation records: ncol slots of F14.3, I1 (LLI), I1 (SSI).
-    Missing or blank entries are NaN.
-    Returns observation values, LLI and SSI, each with shape (len(lines), ncol).
-    """
-    width = ncol * FIELD_WIDTH
-    buf = "".join(ln[:width].ljust(width) for ln in lines).encode("ascii", errors="replace")
-    a = np.frombuffer(buf, dtype=np.uint8).reshape(len(lines), ncol, FIELD_WIDTH)
-
-    num = np.ascontiguousarray(a[:, :, :14])
-    txt = num.view("S14").reshape(len(lines), ncol)
-    txt = np.where((num == ord(" ")).all(axis=2), b"nan", txt)
-    try:
-        vals = txt.astype(np.float64)
-    except ValueError:  # malformed entry somewhere: convert one by one
-        vals = np.array([_float_or_nan(x) for x in txt.ravel()]).reshape(txt.shape)
-
-    def _digit(c: np.ndarray) -> np.ndarray:
-        return np.where((c >= ord("0")) & (c <= ord("9")), c.astype(np.float64) - ord("0"), np.nan)
-
-    return vals, _digit(a[:, :, 14]), _digit(a[:, :, 15])
-
-
-def _float_or_nan(x: bytes) -> float:
-    try:
-        return float(x)
-    except ValueError:
-        return np.nan
 
 
 def obsheader3(

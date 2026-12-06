@@ -53,7 +53,7 @@ p.add_argument(
 )
 p.add_argument(
     "-strict",
-    help="do not use speculative preallocation (slow) let us know if this is needed",
+    help="no effect, kept for compatibility (OBS files are always read in a single pass)",
     action="store_false",
 )
 p.add_argument("-interval", help="read the rinex file only every N seconds", type=float)

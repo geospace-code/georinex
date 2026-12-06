@@ -57,12 +57,6 @@ def test_minimal(tmp_path, filename):
     times = gr.gettime(fn)
     assert times.size == 1
 
-    if dat.rinextype == "obs":
-        if int(dat.version) == 2:
-            assert dat.fast_processing
-        elif int(dat.version) == 3:
-            assert not dat.fast_processing  # FIXME: update when OBS3 fast processing is added.
-
 
 def test_dont_care_file_extension():
     """GeoRinex ignores the file extension and only considers file headers to determine what a file is."""

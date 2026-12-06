@@ -59,9 +59,8 @@ Eind = obs.sv.to_index().str.startswith('E')  # returns a simple Numpy Boolean 1
 Edata = obs.isel(sv=Eind)  # any combination of other indices at same time or before/after also possible
 ```
 
-Uses speculative time preallocation `gr.load(..., fast=True)` by default.
-Set `fast=False` or CLI option `python -m georinex.read -strict` to fall back to double-read strict (slow) preallocation.
-Please open a GitHub issue if this is a problem.
+OBS files are read in a single pass and parsed in one vectorized step, for all selected satellite systems at once.
+The `gr.load(..., fast=)` option and CLI option `-strict` are kept for compatibility but no longer have an effect.
 
 ### Measurement selection
 
