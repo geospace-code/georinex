@@ -86,3 +86,38 @@ def check_time_interval(interval: float | int | timedelta | None) -> timedelta |
         raise TypeError("expect time interval in seconds (float,int) or datetime.timedelta")
 
     return interval
+
+
+FIELD_WIDTH = 16  # F14.3 observation + I1 LLI + I1 SSI
+
+
+def parse_obs_records(lines: list[str], ncol: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    parse fixed-width observation records: ncol slots of F14.3, I1 (LLI), I1 (SSI),
+    as in RINEX 2 and RINEX 3 OBS data records.
+    Missing or blank entries are NaN.
+    Returns observation values, LLI and SSI, each with shape (len(lines), ncol).
+    """
+    width = ncol * FIELD_WIDTH
+    buf = "".join(ln[:width].ljust(width) for ln in lines).encode("ascii", errors="replace")
+    a = np.frombuffer(buf, dtype=np.uint8).reshape(len(lines), ncol, FIELD_WIDTH)
+
+    num = np.ascontiguousarray(a[:, :, :14])
+    txt = num.view("S14").reshape(len(lines), ncol)
+    txt = np.where((num == ord(" ")).all(axis=2), b"nan", txt)
+    try:
+        vals = txt.astype(np.float64)
+    except ValueError:  # malformed entry somewhere: convert one by one
+        vals = np.array([_float_or_nan(x) for x in txt.ravel()]).reshape(txt.shape)
+
+    def _digit(c: np.ndarray) -> np.ndarray:
+        return np.where((c >= ord("0")) & (c <= ord("9")), c.astype(np.float64) - ord("0"), np.nan)
+
+    return vals, _digit(a[:, :, 14]), _digit(a[:, :, 15])
+
+
+def _float_or_nan(x: bytes) -> float:
+    try:
+        return float(x)
+    except ValueError:
+        return np.nan

@@ -3,7 +3,6 @@ from pathlib import Path
 import numpy as np
 import logging
 from datetime import datetime, timedelta
-import io
 import xarray
 import typing as T
 
@@ -13,7 +12,12 @@ except ImportError:
     ecef2geodetic = None
 #
 from .rio import opener, rinexinfo
-from .common import determine_time_system, check_time_interval, check_unique_times
+from .common import (
+    determine_time_system,
+    check_time_interval,
+    check_unique_times,
+    parse_obs_records,
+)
 
 """https://github.com/mvglasow/satstat/wiki/NMEA-IDs"""
 
@@ -67,16 +71,20 @@ def rinexobs3(
 
     if not meas or not meas[0].strip():
         meas = None
-    # %% allocate
-    # times = obstime3(fn)
-    data = xarray.Dataset({}, coords={"time": [], "sv": []})
     if tlim is not None and not isinstance(tlim[0], datetime):
         raise TypeError("time bounds are specified as datetime.datetime")
 
     last_epoch = None
+    # Records of the selected systems are collected as text and parsed in one
+    # vectorized pass at the end. Growing an xarray.Dataset epoch by epoch
+    # (concat/merge) copies all previous data each time, i.e. O(epochs^2).
+    rec_lines: list[str] = []
+    rec_time: list[datetime] = []
+    rec_sv: list[str] = []
     # %% loop
     with opener(fn) as f:
         hdr = obsheader3(f, use, meas)
+        systems = set(hdr["fields"])
 
         # %% process OBS file
         time_offset = []
@@ -94,14 +102,14 @@ def rinexobs3(
                 time_offset.append(float(ln[41:56]))
             except ValueError:
                 pass
-            # %% get SV indices
+            # %% get SV records
             sv = []
-            raw = ""
+            raw = []
             # Number of visible satellites this time %i3  pg. A13
             for _ in range(int(ln[33:35])):
                 ln = f.readline()
                 sv.append(ln[:3])
-                raw += ln[3:]
+                raw.append(ln[3:].rstrip("\r\n"))
 
             if tlim is not None:
                 if time < tlim[0]:
@@ -121,8 +129,14 @@ def rinexobs3(
             if verbose:
                 print(time, end="\r")
 
-            # this time epoch is complete, assemble the data.
-            data = _epoch(data, raw, hdr, time, sv, useindicators, verbose)
+            # this time epoch is complete, keep the records of the selected systems
+            for s, r in zip(sv, raw):
+                if s[:1] in systems:
+                    rec_lines.append(r)
+                    rec_time.append(time)
+                    rec_sv.append(s)
+
+    data = _assemble(rec_lines, rec_time, rec_sv, hdr, useindicators)
 
     # %% patch SV names in case of "G 7" => "G07"
     data = data.assign_coords(sv=[s.replace(" ", "0") for s in data.sv.values.tolist()])
@@ -206,66 +220,69 @@ def obstime3(fn: T.TextIO | Path, verbose: bool = False):
     return times
 
 
-def _epoch(
-    data: xarray.Dataset,
-    raw: str,
+def _assemble(
+    lines: list[str],
+    times: list[datetime],
+    svs: list[str],
     hdr: dict[Hashable, T.Any],
-    time: datetime,
-    sv: list[str],
     useindicators: bool,
-    verbose: bool,
 ) -> xarray.Dataset:
     """
-    block processing of each epoch (time step)
+    build the (time, sv) Dataset from all observation records at once.
+
+    Each record is one satellite at one epoch; systems share variables of the same
+    name (e.g. C1C for G and R), with NaN where a satellite lacks that observable.
     """
-    darr = np.atleast_2d(
-        np.genfromtxt(io.BytesIO(raw.encode("ascii")), delimiter=(14, 1, 1) * hdr["Fmax"])
-    )
-    # %% assign data for each time step
-    for sk in hdr["fields"]:  # for each satellite system type (G,R,S, etc.)
-        # satellite indices "si" to extract from this time's measurements
-        si = [i for i, s in enumerate(sv) if s[0] in sk]
-        if len(si) == 0:  # no SV of this system "sk" at this time
+    if not lines:
+        return xarray.Dataset({}, coords={"time": [], "sv": []})
+
+    utimes = sorted(set(times))
+    usvs = sorted(set(svs))
+    tmap = {t: i for i, t in enumerate(utimes)}
+    smap = {s: i for i, s in enumerate(usvs)}
+    ti = np.fromiter((tmap[t] for t in times), dtype=np.intp, count=len(times))
+    si = np.fromiter((smap[s] for s in svs), dtype=np.intp, count=len(svs))
+    syschar = np.array([s[:1] for s in svs])
+
+    ncol = max([hdr["Fmax"]] + [len(f) for f in hdr["fields"].values()])
+    vals, lli, ssi = parse_obs_records(lines, ncol)
+
+    shape = (len(utimes), len(usvs))
+    out: dict[str, np.ndarray] = {}
+
+    def _put(name: str, rows: np.ndarray, src: np.ndarray) -> None:
+        if name not in out:
+            out[name] = np.full(shape, np.nan)
+        out[name][ti[rows], si[rows]] = src[rows]
+
+    for sk, fields in hdr["fields"].items():  # for each satellite system type (G,R,S, etc.)
+        rows = np.flatnonzero(syschar == sk)
+        if rows.size == 0:
             continue
 
-        # measurement indices "di" to extract at this time step
-        di = hdr["fields_ind"][sk]
-        garr = darr[si, :]
-        garr = garr[:, di]
-
-        gsv = np.array(sv)[si]
-
-        dsf: dict[str, tuple] = {}
-        for i, k in enumerate(hdr["fields"][sk]):
-            dsf[k] = (("time", "sv"), np.atleast_2d(garr[:, i * 3]))
-
+        for k, c in zip(fields, _field_columns(hdr["fields_ind"][sk], len(fields))):
+            _put(k, rows, vals[:, c])
             if useindicators:
-                dsf = _indicators(dsf, k, garr[:, i * 3 + 1 : i * 3 + 3])
+                # LLI (loss of lock) and SSI (signal strength)
+                if k.startswith(("L1", "L2")):
+                    _put(k + "lli", rows, lli[:, c])
+                _put(k + "ssi", rows, ssi[:, c])
 
-        if verbose:
-            print(time, "\r", end="")
-
-        epoch_data = xarray.Dataset(dsf, coords={"time": [time], "sv": gsv})
-        if len(data) == 0:
-            data = epoch_data
-        elif len(hdr["fields"]) == 1:  # one satellite system selected, faster to process
-            data = xarray.concat((data, epoch_data), dim="time")
-        else:  # general case, slower for different satellite systems all together
-            data = xarray.merge((data, epoch_data))
-
-    return data
+    return xarray.Dataset(
+        {k: (("time", "sv"), v) for k, v in out.items()},
+        coords={"time": np.array(utimes, dtype="datetime64[ns]"), "sv": usvs},
+    )
 
 
-def _indicators(d: dict, k: str, arr: np.ndarray) -> dict[str, tuple]:
+def _field_columns(ind: T.Any, nfields: int) -> list[int]:
     """
-    handle LLI (loss of lock) and SSI (signal strength)
+    column (observation slot) of each selected field in the records of one system.
+    `ind` is hdr["fields_ind"][system]: a slice for all fields, or a boolean mask
+    over the (obs, LLI, SSI) triplets of the selected fields.
     """
-    if k.startswith(("L1", "L2")):
-        d[k + "lli"] = (("time", "sv"), np.atleast_2d(arr[:, 0]))
-
-    d[k + "ssi"] = (("time", "sv"), np.atleast_2d(arr[:, 1]))
-
-    return d
+    if isinstance(ind, slice):
+        return list(range(nfields))
+    return np.flatnonzero(np.asarray(ind)[::3]).tolist()[:nfields]
 
 
 def obsheader3(
@@ -376,7 +393,7 @@ def obsheader3(
                         ind[i] = True
 
             fields[sk] = np.array(fields[sk])[ind].tolist()
-            sysind[sk] = np.empty(Fmax * 3, dtype=bool)  # *3 due to LLI, SSI
+            sysind[sk] = np.zeros(Fmax * 3, dtype=bool)  # *3 due to LLI, SSI
             for j, i in enumerate(ind):
                 sysind[sk][j * 3 : j * 3 + 3] = i
     else:

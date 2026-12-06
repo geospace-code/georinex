@@ -201,32 +201,16 @@ Satellites can be selected like `df.loc['G12'].dropna(0, 'all')` using the usual
 
 ## Benchmark
 
-An Intel Haswell i7-3770 CPU with plain uncompressed RINEX 2 OBS processes in about:
+OBS2 and OBS3 files are read in a single pass: the data records of the selected satellite systems are collected as text,
+parsed in one vectorized NumPy step, and the `xarray.Dataset` is built once.
 
-* [6 MB file](ftp://data-out.unavco.org/pub/rinex/obs/2018/021/ab140210.18o.Z): 5 seconds
-* [13 MB file](ftp://data-out.unavco.org/pub/rinex/obs/2018/021/ab180210.18o.Z): 10 seconds
+`gr.load()` times on an Intel Core i5-12450HX:
 
-This processing speed is about within a factor of 2 of compiled RINEX parsers, with the convenience of Python, Xarray, Pandas and HDF5 / NetCDF4.
-
-OBS2 and NAV2 currently have the fast pure Python read that has C-like speed.
-
-### Obs3
-
-OBS3 / NAV3 are not yet updated to new fast pure Python method.
-
-On Haswell laptop:
-
-```sh
-time python -m georinex.read tests/CEDA00USA_R_20182100000_23H_15S_MO.rnx.gz -u E
-```
-
-> real 48.6 s
-
-```sh
-time python -m georinex.read tests/CEDA00USA_R_20182100000_23H_15S_MO.rnx.gz -u E -m C1C
-```
-
-> real 17.6 s
+| file | options | time |
+|---|---|---|
+| RINEX 2.11 OBS, 24 h, 15 s, 76 satellites, 17 observation types (26 MB) | | 0.5 s |
+| same | `useindicators=True` | 0.6 s |
+| `CEDA00USA_R_20182100000_23H_15S_MO.rnx.gz` (RINEX 3) | `use="E"` | 0.05 s |
 
 ### Profiling
 

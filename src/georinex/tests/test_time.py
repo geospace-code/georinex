@@ -56,9 +56,6 @@ def test_tlim(fn, tlim, tref, tlen):
 
     assert (times == tref).all()
 
-    if dat.rinextype == "obs" and 2 <= dat.version < 3:
-        assert dat.fast_processing
-
     alltimes = gr.gettime(fn)
     assert isinstance(alltimes, np.ndarray)
     assert alltimes.size == tlen

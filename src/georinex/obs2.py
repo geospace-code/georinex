@@ -3,7 +3,6 @@ from collections.abc import Hashable
 from pathlib import Path
 import numpy as np
 import logging
-import io
 from math import ceil
 from datetime import datetime, timedelta
 import xarray
@@ -15,7 +14,13 @@ except ImportError:
     ecef2geodetic = None
 
 from .rio import opener, rinexinfo
-from .common import determine_time_system, check_ram, check_time_interval, check_unique_times
+from .common import (
+    determine_time_system,
+    check_ram,
+    check_time_interval,
+    check_unique_times,
+    parse_obs_records,
+)
 
 __all__ = ["rinexobs2", "rinexsystem2", "obsheader2", "obstime2"]
 
@@ -30,34 +35,131 @@ def rinexobs2(
     *,
     fast: bool = True,
     interval: float | int | timedelta | None = None,
-):
+) -> xarray.Dataset:
+    """
+    process RINEX OBS 2 data
+
+    fn: RINEX OBS 2 filename
+    use: satellite systems to read e.g. {'G', 'R'}, default all
+
+    tlim: read between these time bounds
+    useindicators: SSI, LLI are output
+    meas:  'L1'  or  ['L1', 'C1'] or similar
+
+    fast: no effect, kept for compatibility. The file is read in a single pass
+          without preallocation.
+
+    interval: allows decimating file read by time e.g. every 5 seconds.
+              Useful to speed up reading of very large RINEX files
+    """
     if isinstance(use, str):
         use = {use}
 
     if not use:
         use = {"C", "E", "G", "J", "R", "S"}
 
-    obs = xarray.Dataset(
-        {}, coords={"time": np.array([], dtype="datetime64[ns]"), "sv": np.array([], dtype="<U3")}
-    )
-    attrs: dict[Hashable, T.Any] = {}
-    for u in use:
-        o = rinexsystem2(
-            fn,
-            system=u,
-            tlim=tlim,
-            useindicators=useindicators,
-            meas=meas,
-            verbose=verbose,
-            fast=fast,
-            interval=interval,
+    if tlim is not None and not isinstance(tlim[0], datetime):
+        raise TypeError("time bounds are specified as datetime.datetime")
+
+    interval = check_time_interval(interval)
+
+    hdr = obsheader2(fn, useindicators, meas)
+
+    systems = set(use) if hdr["systems"] == "M" else set(use) & {hdr["systems"]}
+    if not systems:
+        logging.debug(f"systems {use} in {fn} were not present")
+        return xarray.Dataset(
+            {},
+            coords={
+                "time": np.array([], dtype="datetime64[ns]"),
+                "sv": np.array([], dtype="<U3"),
+            },
         )
 
-        if len(o.variables) > 0:
-            attrs = o.attrs
-            obs = xarray.merge((obs, o))
+    Nl_sv = hdr["Nl_sv"]
+    # Records of the selected systems are collected as text and parsed in one
+    # vectorized pass at the end, so the file is read only once for all systems.
+    rec_lines: list[str] = []
+    rec_time: list[datetime] = []
+    rec_sv: list[str] = []
+    # %% start reading
+    with opener(fn) as f:
+        _skip_header(f)
 
-    obs.attrs = attrs
+        last_epoch = None
+        # %% time handling / skipping
+        for ln in f:
+            try:
+                time_epoch = _timeobs(ln)
+            except ValueError:
+                continue
+
+            if tlim is not None:
+                if time_epoch < tlim[0]:  # before specified start-time
+                    _skip(f, ln, Nl_sv)
+                    continue
+                elif time_epoch > tlim[1]:  # reached end-time of read
+                    break
+
+            if interval is not None:
+                if last_epoch is None:  # initialization
+                    last_epoch = time_epoch
+                else:
+                    if time_epoch - last_epoch < interval:
+                        _skip(f, ln, Nl_sv)
+                        continue
+                    else:
+                        last_epoch += interval
+
+            if verbose:
+                print(time_epoch, end="\r")
+            # %% get SV indices
+            try:
+                sv = _getsvind(f, ln)
+            except ValueError as e:
+                logging.debug(e)
+                continue
+            # %% keep the records of the selected systems
+            for s in sv:
+                # NOT readline(80), but readline()[:80] is needed!
+                raw = [f.readline().rstrip("\r\n")[:80].ljust(80) for _ in range(Nl_sv)]
+                if s[0] not in systems:
+                    continue
+                try:
+                    name = f"{s[0]}{int(s[1:]):02d}"  # "G 7" => "G07"
+                except ValueError:
+                    logging.debug(f"{time_epoch}: bad satellite ID {s}")
+                    continue
+
+                rec_lines.append("".join(raw))
+                rec_time.append(time_epoch)
+                rec_sv.append(name)
+
+    obs = _assemble(rec_lines, rec_time, rec_sv, hdr, useindicators, fn)
+    # %% attributes
+    obs.attrs["version"] = hdr["version"]
+
+    # Get interval from header or derive it from the data
+    if "interval" in hdr.keys():
+        obs.attrs["interval"] = hdr["interval"]
+    elif obs.time.size > 1:
+        # median is robust against gaps
+        obs.attrs["interval"] = np.median(np.diff(obs.time) / np.timedelta64(1, "s"))
+    else:
+        obs.attrs["interval"] = np.nan
+
+    obs.attrs["rinextype"] = "obs"
+    obs.attrs["fast_processing"] = 0  # bool is not allowed in NetCDF4
+    obs.attrs["time_system"] = determine_time_system(hdr)
+    if isinstance(fn, Path):
+        obs.attrs["filename"] = fn.name
+    if "rxmodel" in hdr.keys():
+        obs.attrs["rxmodel"] = hdr["rxmodel"]
+    if "position" in hdr.keys():
+        obs.attrs["position"] = hdr["position"]
+
+    if "position_geodetic" in hdr.keys():
+        obs.attrs["position_geodetic"] = hdr["position_geodetic"]
 
     return obs
 
@@ -74,280 +176,82 @@ def rinexsystem2(
     interval: float | int | timedelta | None = None,
 ) -> xarray.Dataset:
     """
-    process RINEX OBS data
-
-    fn: RINEX OBS 2 filename
-    system: 'G', 'R', or similar
-
-    tlim: read between these time bounds
-    useindicators: SSI, LLI are output
-    meas:  'L1C'  or  ['L1C', 'C1C'] or similar
-
-    fast: speculative preallocation based on minimum SV assumption and file size.
-          Avoids double-reading file and more complicated linked lists.
-          Believed that Numpy array should be faster than lists anyway.
-          Reduce Nsvmin if error (let us know)
-
-    t_interval: allows decimating file read by time e.g. every 5 seconds.
-                Useful to speed up reading of very large RINEX files
+    process RINEX OBS 2 data of one satellite system, e.g. 'G' or 'R'.
+    See rinexobs2() for the other parameters.
     """
-    Lf = 14
     if not isinstance(system, str):
         raise TypeError("System type() must be str")
 
-    if tlim is not None and not isinstance(tlim[0], datetime):
-        raise TypeError("time bounds are specified as datetime.datetime")
-
-    interval = check_time_interval(interval)
-    # %% allocation
-    """
-    Nsvsys may need updating as GNSS systems grow.
-    Let us know if you needed to change them.
-
-    Beidou is 35 max
-    Galileo is 36 max
-    """
-    Nsvsys = 36
-
-    hdr = obsheader2(fn, useindicators, meas)
-
-    if hdr["systems"] != "M" and system != hdr["systems"]:
-        logging.debug(f"system {system} in {fn} was not present")
-        return xarray.Dataset({})
-    # %% preallocate
-    if fast:
-        Nextra = _fast_alloc(fn, hdr["Nl_sv"])
-        fast = Nextra > 0
-        if verbose and not fast:
-            logging.info(f"fast mode disabled due to estimation problem, Nextra: {Nextra}")
-    else:
-        Nextra = 0
-
-    times = _num_times(fn, Nextra, tlim, verbose)
-    Nt = times.size
-
-    Npages = hdr["Nobsused"] * 3 if useindicators else hdr["Nobsused"]
-
-    memneed = Npages * Nt * Nsvsys * 8  # 8 bytes => 64-bit float
-    check_ram(memneed, fn)
-    data = np.empty((Npages, Nt, Nsvsys))
-    data.fill(np.nan)
-    # %% start reading
-    with opener(fn) as f:
-        _skip_header(f)
-
-        # %% process data
-        j = -1  # not enumerate in case of time error
-        last_epoch = None
-        # %% time handling / skipping
-        for ln in f:
-            try:
-                time_epoch = _timeobs(ln)
-            except ValueError:
-                continue
-
-            if tlim is not None:
-                if time_epoch < tlim[0]:  # before specified start-time
-                    _skip(f, ln, hdr["Nl_sv"])
-                    continue
-                elif time_epoch > tlim[1]:  # reached end-time of read
-                    break
-
-            if interval is not None:
-                if last_epoch is None:  # initialization
-                    last_epoch = time_epoch
-                else:
-                    if time_epoch - last_epoch < interval:
-                        _skip(f, ln, hdr["Nl_sv"])
-                        continue
-                    else:
-                        last_epoch += interval
-
-            # %% j += 1 must be after all time skipping
-            j += 1
-
-            if verbose:
-                print(time_epoch, end="\r")
-
-            if fast:
-                try:
-                    times[j] = time_epoch
-                except IndexError as e:
-                    raise IndexError(
-                        f'may be "fast" mode bug, try fast=False or "-strict" command-line option {e}'
-                    )
-            # %% Does anyone need this?
-            #            try:
-            #                toffset = ln[68:80]
-            #            except ValueError:
-            #                pass
-            # %% get SV indices
-            try:
-                sv = _getsvind(f, ln)
-            except ValueError as e:
-                logging.debug(e)
-                continue
-            # %% select one, a few, or all satellites
-            iuse = [i for i, s in enumerate(sv) if s[0] == system]
-            if len(iuse) == 0:
-                _skip(f, ln, hdr["Nl_sv"], sv)
-                continue
-
-            gsv = np.array(sv)[iuse]
-            # %% assign data for each time step
-            raws = []
-            for s in sv:
-                # don't process discarded satellites
-                if s[0] != system:
-                    for _ in range(hdr["Nl_sv"]):
-                        f.readline()
-                    continue
-                # .rstrip() necessary to handle variety of files and Windows vs. Unix
-                # NOT readline(80), but readline()[:80] is needed!
-                raw = [
-                    f"{f.readline()[:80]:80s}" for _ in range(hdr["Nl_sv"])
-                ]  # .rstrip() adds no significant process time
-
-                raws.append("".join(raw))
-            """
-            it is about 5x faster to call np.genfromtxt() for all sats and then index,
-            vs. calling np.genfromtxt() for each sat.
-            """
-            # can't use "usecols" with "delimiter"
-            # FIXME: only read requested meas=
-            darr = np.empty((len(raws), hdr["Nobsused"]))
-            darr.fill(np.nan)
-            for i, r in enumerate(raws):
-                for k in range(hdr["Nobs"]):
-                    v = r[k * (Lf + 2) : (k + 1) * (Lf + 2)]
-
-                    if useindicators:
-                        if v[:-2].strip():
-                            darr[i, k * 3] = float(v[:-2])
-
-                        if v[-2].strip():
-                            darr[i, k * 3 + 1] = float(v[-2])
-
-                        if v[-1].strip():
-                            darr[i, k * 3 + 2] = float(v[-1])
-                    else:
-                        if v[:-2].strip():
-                            darr[i, k] = float(v[:-2])
-
-            assert darr.shape[0] == gsv.size
-
-            # %% select only "used" satellites
-            isv = [int(s[1:]) - 1 for s in gsv]
-
-            for i, k in enumerate(hdr["fields_ind"]):
-                if useindicators:
-                    data[i * 3, j, isv] = darr[:, k * 3]
-                    # FIXME which other should be excluded?
-                    ind = i if meas is not None else k
-                    if not hdr["fields"][ind].startswith("S"):
-                        if hdr["fields"][ind].startswith("L"):
-                            data[i * 3 + 1, j, isv] = darr[:, k * 3 + 1]
-
-                        data[i * 3 + 2, j, isv] = darr[:, k * 3 + 2]
-                else:
-                    data[i, j, isv] = darr[:, k]
-    # %% output gathering
-    data = data[:, : times.size, :]  # trims down for unneeded preallocated
-
-    fields = []
-    for field in hdr["fields"]:
-        fields.append(field)
-        if useindicators:
-            if field not in {"S1", "S2", "S5"}:
-                if field in {"L1", "L2", "L5"}:
-                    fields.append(f"{field}lli")
-                else:
-                    fields.append(None)
-                fields.append(f"{field}ssi")
-            else:
-                fields.extend([None, None])
-
-    obs = xarray.Dataset(
-        coords={"time": times, "sv": [f"{system}{i:02d}" for i in range(1, Nsvsys + 1)]}
+    return rinexobs2(
+        fn,
+        use={system},
+        tlim=tlim,
+        useindicators=useindicators,
+        meas=meas,
+        verbose=verbose,
+        fast=fast,
+        interval=interval,
     )
 
-    for i, k in enumerate(fields):
-        # FIXME: for limited time span reads, this drops unused data variables
-        # if np.isnan(data[i, ...]).all():
-        #     continue
-        if k is None:
-            continue
-        obs[k] = (("time", "sv"), data[i, :, :])
+
+def _assemble(
+    lines: list[str],
+    times: list[datetime],
+    svs: list[str],
+    hdr: dict[Hashable, T.Any],
+    useindicators: bool,
+    fn: T.TextIO | Path,
+) -> xarray.Dataset:
+    """
+    build the (time, sv) Dataset from all observation records at once.
+    Each record is one satellite at one epoch, all its Nl_sv lines joined.
+    Satellites or epochs without any data are dropped.
+    """
+    utimes = sorted(set(times))
+    usvs = sorted(set(svs))
+    tmap = {t: i for i, t in enumerate(utimes)}
+    smap = {s: i for i, s in enumerate(usvs)}
+    ti = np.fromiter((tmap[t] for t in times), dtype=np.intp, count=len(times))
+    si = np.fromiter((smap[s] for s in svs), dtype=np.intp, count=len(svs))
+
+    shape = (len(utimes), len(usvs))
+    # one observation variable per field, plus LLI and SSI (the same as earlier
+    # versions of this reader: LLI for L1, L2, L5 only, no indicators for S1, S2, S5)
+    fields = hdr["fields"]
+    Nvar = len(fields) * (3 if useindicators else 1)
+    check_ram(Nvar * shape[0] * shape[1] * 8, fn)  # 8 bytes => 64-bit float
+
+    if lines:
+        vals, lli, ssi = parse_obs_records(lines, max(hdr["Nobs"], 1))
+    else:
+        vals = lli = ssi = np.empty((0, max(hdr["Nobs"], 1)))
+
+    def _grid(src: np.ndarray | None) -> np.ndarray:
+        g = np.full(shape, np.nan)
+        if src is not None:
+            g[ti, si] = src
+        return g
+
+    out: dict[str, np.ndarray] = {}
+    for field, c in zip(fields, hdr["fields_ind"]):
+        out[field] = _grid(vals[:, c])
+        if useindicators and field not in {"S1", "S2", "S5"}:
+            if field in {"L1", "L2", "L5"}:
+                out[f"{field}lli"] = _grid(lli[:, c])
+            out[f"{field}ssi"] = _grid(None if field.startswith("S") else ssi[:, c])
+
+    obs = xarray.Dataset(
+        {k: (("time", "sv"), v) for k, v in out.items()},
+        coords={
+            "time": np.array(utimes, dtype="datetime64[ns]"),
+            "sv": np.array(usvs, dtype="<U3"),
+        },
+    )
 
     obs = obs.dropna(dim="sv", how="all")
     obs = obs.dropna(dim="time", how="all")  # when tlim specified
-    # %% attributes
-    obs.attrs["version"] = hdr["version"]
-
-    # Get interval from header or derive it from the data
-    if "interval" in hdr.keys():
-        obs.attrs["interval"] = hdr["interval"]
-    elif "time" in obs.coords.keys():
-        # median is robust against gaps
-        try:
-            obs.attrs["interval"] = np.median(np.diff(obs.time) / np.timedelta64(1, "s"))
-        except TypeError:
-            pass
-    else:
-        obs.attrs["interval"] = np.nan
-
-    obs.attrs["rinextype"] = "obs"
-    obs.attrs["fast_processing"] = int(fast)  # bool is not allowed in NetCDF4
-    obs.attrs["time_system"] = determine_time_system(hdr)
-    if isinstance(fn, Path):
-        obs.attrs["filename"] = fn.name
-    if "rxmodel" in hdr.keys():
-        obs.attrs["rxmodel"] = hdr["rxmodel"]
-    if "position" in hdr.keys():
-        obs.attrs["position"] = hdr["position"]
-
-    if "position_geodetic" in hdr.keys():
-        obs.attrs["position_geodetic"] = hdr["position_geodetic"]
 
     return obs
-
-
-def _num_times(
-    fn: T.TextIO | Path, Nextra: int, tlim: tuple[datetime, datetime] | None, verbose: bool
-):
-    """
-    estimate number of times in a RINEX OBS file
-    """
-
-    Nsvmin = 6  # based on GPS only, 20 deg. min elev. at poles
-
-    if Nextra:
-        """
-        estimated number of satellites per file:
-        RINEX OBS2 files have at least one 80-byte line per time: Nsvmin * ceil(Nobs / 5)
-
-        Open the file and seek because often we're using compressed files
-        that have been decompressed in memory only--there is no on-disk
-        uncompressed file.
-        """
-        with opener(fn) as f:
-            f.seek(0, io.SEEK_END)
-            filesize = f.tell()
-            f.seek(0, io.SEEK_SET)  # NEED THIS for io.StringIO input from user!
-
-        Nt = ceil(filesize / 80 / (Nsvmin * Nextra))
-        times = np.empty(Nt, dtype=datetime)
-    else:
-        """
-        strict preallocation by double-reading file, OK for < 100 MB files
-        """
-        t = obstime2(fn, verbose=verbose)  # < 10 ms for 24 hour 15 second cadence
-        if tlim is not None:
-            times = t[(tlim[0] <= t) & (t <= tlim[1])]
-        else:
-            times = t
-
-    return times
 
 
 def obsheader2(
@@ -396,8 +300,6 @@ def obsheader2(
         pass
 
     hdr["Nobs"] = Nobs
-    # 5 observations per line (incorporating LLI, SSI)
-    hdr["Nl_sv"] = ceil(hdr["Nobs"] / 5)
     # %% list with receiver location in x,y,z cartesian ECEF (OPTIONAL)
     try:
         hdr["position"] = [float(j) for j in hdr["APPROX POSITION XYZ"].split()]
@@ -429,6 +331,10 @@ def obsheader2(
         hdr["fields"] = np.array(hdr["fields"])[ind].tolist()
     except KeyError:
         pass
+
+    # 5 observations per line (incorporating LLI, SSI).
+    # After the Nobs correction above: a wrong declared count must not misalign the records.
+    hdr["Nl_sv"] = ceil(hdr["Nobs"] / 5)
 
     hdr["Nobsused"] = hdr["Nobs"]
     if useindicators:
@@ -602,47 +508,3 @@ def _skip_header(f: T.TextIO):
     for ln in f:
         if "END OF HEADER" in ln:
             break
-
-
-def _fast_alloc(fn: T.TextIO | Path, Nl_sv: int) -> int:
-    """
-    prescan first N lines of file to see if it truncates to less than 80 bytes
-
-    Picking N:  N > Nobs+4 or so.
-      100 seemed a good start.
-    """
-    if isinstance(fn, Path):
-        assert fn.is_file(), "need freshly opened file"
-    elif isinstance(fn, io.StringIO):
-        fn.seek(0)
-    else:
-        raise TypeError(f"Unknown filetype {type(fn)}")
-
-    ln = ""  # in case of truncated file, don't crash
-    with opener(fn) as f:
-        _skip_header(f)
-        # %% find the first line with time (sometimes a blank line or two after header)
-        for ln in f:
-            try:
-                t = _timeobs(ln)
-            except ValueError:
-                continue
-
-            if isinstance(t, datetime):
-                break
-
-        try:
-            _getsvind(f, ln)
-        except ValueError as e:
-            logging.debug(e)
-            return 0
-
-        raw = [f.readline() for _ in range(Nl_sv)]
-
-    lens = list(map(len, raw))
-    if max(lens) < 79:  # oddly formatted file, no prediction
-        return 0
-
-    shorts = sum(ln < 79 for ln in lens)
-
-    return len(lens) - shorts

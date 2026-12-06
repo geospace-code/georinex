@@ -14,9 +14,6 @@ def test_fast_slow():
 
     assert fobs.equals(sobs)
 
-    assert fobs.fast_processing
-    assert not sobs.fast_processing
-
 
 def test_meas_continuation():
     """
@@ -52,8 +49,6 @@ def test_meas_continuation():
 
     times = gr.to_datetime(obs.time)
     assert times.size == 9
-
-    assert obs.fast_processing
 
 
 def test_meas_one():
@@ -95,8 +90,6 @@ def test_meas_one():
     assert C1.shape == (2, 14)  # two times, 14 SVs overall for all systems in this file
     assert C1.sel(sv="G07").values == approx([22227666.76, 25342359.37])
 
-    assert obs.fast_processing
-
 
 def test_meas_two():
     fn = ir.files(f"{__package__}.data") / "demo.10o"
@@ -117,8 +110,6 @@ def test_meas_two():
 
     assert not C1.equals(L1)
 
-    assert obs.fast_processing
-
 
 def test_meas_miss():
     fn = ir.files(f"{__package__}.data") / "demo.10o"
@@ -133,7 +124,6 @@ def test_meas_miss():
     with pytest.raises(KeyError):
         S2.sel(sv="R23")
 
-    assert obs.fast_processing
     # %% measurement not in any system
     obs = gr.load(fn, meas="nonsense")
     assert len(obs) == 0
@@ -142,8 +132,6 @@ def test_meas_miss():
     assert "L1" not in obs
     assert "P1" in obs and "P2" in obs
     assert len(obs.data_vars) == 2
-
-    assert obs.fast_processing
 
 
 def test_mangled_data():
@@ -161,8 +149,6 @@ def test_mangled_data():
             datetime(2018, 6, 22, 6, 18),
         )
     ).all()
-
-    assert not obs.fast_processing
 
 
 def test_mangled_times():
@@ -185,8 +171,6 @@ def test_one_sv():
 
     assert (times == [datetime(2010, 3, 5, 0, 0), datetime(2010, 3, 5, 0, 0, 30)]).all()
 
-    assert obs.fast_processing
-
 
 @pytest.mark.parametrize("use", (None, {"G", "R", "S"}))
 def test_all_systems(tmp_path, use):
@@ -201,7 +185,6 @@ def test_all_systems(tmp_path, use):
     obs = gr.load(ir.files(f"{__package__}.data") / "demo.10o", use=use)
 
     assert obs.equals(truth)
-    assert obs.fast_processing
 
     assert obs.position == pytest.approx([4789028.4701, 176610.0133, 4195017.031])
     try:
@@ -227,7 +210,6 @@ def test_one_system(use):
 
     obs = gr.load(ir.files(f"{__package__}.data") / "demo.10o", use=use)
     assert obs.equals(truth)
-    assert obs.fast_processing
 
 
 def test_multi_system():
@@ -238,7 +220,6 @@ def test_multi_system():
 
     obs = gr.load(ir.files(f"{__package__}.data") / "demo.10o", use=("G", "R"))
     assert obs.equals(truth)
-    assert obs.fast_processing
 
 
 def test_all_indicators():
@@ -251,7 +232,6 @@ def test_all_indicators():
     truth = gr.rinexobs(ir.files(f"{__package__}.data") / "r2all_indicators.nc", group="OBS")
 
     assert obs.equals(truth)
-    assert obs.fast_processing
 
 
 def test_meas_indicators():
@@ -264,7 +244,6 @@ def test_meas_indicators():
     truth = gr.rinexobs(ir.files(f"{__package__}.data") / "r2_C1_indicators.nc", group="OBS")
 
     assert obs.equals(truth)
-    assert obs.fast_processing
 
 
 def test_meas_onesys_indicators():
@@ -275,7 +254,6 @@ def test_meas_onesys_indicators():
     C1 = obs["C1"]
 
     assert C1.sel(sv="G07").values == approx([22227666.76, 25342359.37])
-    assert obs.fast_processing
 
 
 @pytest.mark.parametrize("fn, tname", [("demo.10o", "GPS"), ("default_time_system2.10o", "GLO")])
@@ -292,3 +270,26 @@ def test_wrong_header_count():
     S2 = obs["S2"].dropna(dim="sv", how="all")
 
     assert S2.sel(sv="G31").item() == approx(63.0)
+
+
+@pytest.mark.parametrize("useindicators", (False, True))
+def test_wrong_header_count_lines(tmp_path, useindicators):
+    """
+    declared count of OBS2 types needs fewer lines per satellite than the listed types:
+    5 declared => 1 line, 7 listed => 2 lines. The listed types must decide.
+    """
+    fn = ir.files(f"{__package__}.data") / "demo.10o"
+    lines = fn.read_text().splitlines(keepends=True)
+    for i, ln in enumerate(lines):
+        if "# / TYPES OF OBSERV" in ln:
+            assert ln.startswith("     7")
+            lines[i] = "     5" + ln[6:]
+            break
+    bad = tmp_path / "declared_fewer.10o"
+    bad.write_text("".join(lines))
+
+    truth = gr.load(fn, useindicators=useindicators)
+    obs = gr.load(bad, useindicators=useindicators)
+
+    assert obs.C1.sel(sv="G07").values == approx([22227666.76, 25342359.37])
+    assert obs.equals(truth)

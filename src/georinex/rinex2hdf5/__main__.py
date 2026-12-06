@@ -45,7 +45,7 @@ p.add_argument(
 )
 p.add_argument(
     "-strict",
-    help="do not use speculative preallocation (slow) let us know if this is needed",
+    help="no effect, kept for compatibility (OBS files are always read in a single pass)",
     action="store_false",
 )
 P = p.parse_args()

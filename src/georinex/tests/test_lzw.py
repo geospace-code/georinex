@@ -18,5 +18,3 @@ def test_obs2_lzw():
     hdr = gr.rinexheader(fn)
 
     assert hdr["t0"] <= gr.to_datetime(obs.time[0])
-
-    assert not obs.fast_processing
