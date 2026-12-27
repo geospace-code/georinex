@@ -18,6 +18,39 @@ def test_fast_slow():
     assert not sobs.fast_processing
 
 
+@pytest.mark.parametrize("fast", [False, True])
+def test_high_beidou_prns(tmp_path, fast):
+    fn = tmp_path / "mixed.26o"
+    header = (
+        "     2.11           OBSERVATION DATA    M (MIXED)           RINEX VERSION / TYPE\n"
+        "     2    C1    L1                                          # / TYPES OF OBSERV\n"
+        "  2026     1     1     0     0     0.0000000     GPS        TIME OF FIRST OBS\n"
+        "                                                            END OF HEADER\n"
+    )
+    with fn.open("w") as f:
+        f.write(header)
+        for second, satellites in (
+            (0, "C01C03C06C11C26G01"),
+            (30, "C59G01C01C63C37C03"),
+        ):
+            f.write(f" 26  1  1  0  0 {second:2d}.0000000  0  6{satellites}\n")
+            for i in range(6):
+                record = f"{1000 * second + i:14.3f}  {100 + i:14.3f}17"
+                f.write(f"{record:80s}\n")
+
+    obs = gr.load(fn, use={"C", "G"}, useindicators=True, fast=fast)
+    expected = ["C01", "C03", "C06", "C11", "C26", "C37", "C59", "C63", "G01"]
+    assert obs.sv.values.tolist() == expected
+    assert obs.fast_processing == fast
+    assert obs.C1.sel(sv="C01").values.tolist() == [0, 30002]
+    assert obs.C1.sel(sv="G01").values.tolist() == [5, 30001]
+    assert obs.C1.sel(sv="C59").isnull().values.tolist() == [True, False]
+    assert obs.C1.sel(sv="C59").values[1] == 30000
+    assert obs.L1.sel(sv="C63").values[1] == 103
+    assert obs.L1lli.sel(sv="C63").values[1] == 1
+    assert obs.L1ssi.sel(sv="C63").values[1] == 7
+
+
 def test_meas_continuation():
     """
     tests OBS2 files with more than 10 types of observations
