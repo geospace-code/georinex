@@ -100,13 +100,7 @@ def rinexsystem2(
 
     interval = check_time_interval(interval)
     # %% allocation
-    """
-    Nsvsys may need updating as GNSS systems grow.
-    Let us know if you needed to change them.
-
-    Beidou is 35 max
-    Galileo is 36 max
-    """
+    # Initial capacity only. A sparse epoch can include a high PRN such as C59.
     Nsvsys = 36
 
     hdr = obsheader2(fn, useindicators, meas)
@@ -238,6 +232,16 @@ def rinexsystem2(
 
             # %% select only "used" satellites
             isv = [int(s[1:]) - 1 for s in gsv]
+            required = max(isv) + 1
+            if required > Nsvsys:
+                # RINEX 2 has two digits per satellite number. Grow only the
+                # current system and leave earlier epochs of new columns missing.
+                capacity = max(required, min(2 * Nsvsys, 99))
+                check_ram(Npages * Nt * capacity * data.itemsize, fn)
+                data = np.pad(
+                    data, ((0, 0), (0, 0), (0, capacity - Nsvsys)), constant_values=np.nan
+                )
+                Nsvsys = capacity
 
             for i, k in enumerate(hdr["fields_ind"]):
                 if useindicators:
