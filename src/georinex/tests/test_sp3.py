@@ -19,9 +19,35 @@ def test_sp3a(fn):
     assert G2["clock"].item() == approx(-131.328686)
 
     if fn.startswith("example1"):
-        assert G2["velocity"].isnull().all()
+        assert dat["velocity"].isnull().all()
+        assert dat["dclock"].isnull().all()
     elif fn.startswith("example2"):
         assert G2["velocity"].data == approx([-8178.97433, -9924.32932, 27813.754308])
+        assert G2["dclock"].item() == approx(-0.025238)
+
+
+def test_sp3_missing_satellites():
+    dat = gr.load(ir.files(f"{__package__}.data") / "example2.sp3a")
+
+    # At the second epoch only satellites 1, 2 and 31 have records.
+    epoch = dat.isel(time=1)
+    last = epoch.sel(sv="31")
+    assert last["position"].data == approx([5629.986510, -25241.323751, -5659.769347])
+    assert last["clock"].item() == approx(71.118497)
+    assert last["velocity"].data == approx([5213.646243, -5585.922919, 30831.379942])
+    assert last["dclock"].item() == approx(0.040199)
+
+    for field in ("position", "clock", "velocity", "dclock"):
+        assert epoch.sel(sv="4")[field].isnull().all()
+        assert dat.isel(time=0).sel(sv="5")[field].isnull().all()
+
+
+def test_sp3_unlisted_satellite(tmp_path):
+    text = (ir.files(f"{__package__}.data") / "minimal.sp3c").read_text()
+    path = tmp_path / "unlisted.sp3"
+    path.write_text(text.replace("PG01", "PE01"), encoding="ascii")
+    with pytest.raises(ValueError, match="E01"):
+        gr.load(path)
 
 
 @pytest.mark.parametrize("fn", ["igs19362.sp3c"])

@@ -10,6 +10,7 @@ import numpy as np
 import logging
 from pathlib import Path
 from datetime import datetime, timedelta
+from itertools import chain
 
 from .rio import first_nonblank_line, opener
 
@@ -54,45 +55,36 @@ def load_sp3(fn: Path, outfn: Path | None) -> xarray.Dataset:
             svs += get_sv(f.readline(), unread_sv)
             unread_sv -= 17
         # let us know if you need these intermediate lines parsed
-        for ln in f:
-            if ln.startswith("*"):
+        for first_epoch in f:
+            if first_epoch.startswith("*"):
                 break
-        if not ln.startswith("*"):  # EOF
+        else:
             raise ValueError(f"{fn} appears to be badly malformed")
         # the rest of the file is data, punctuated by epoch lines
+        sv_index = {sv: i for i, sv in enumerate(svs)}
+        times = []
         ecefs = []
         clocks = []
         vels = []
-        ecef = np.empty((Nsv, 3))
-        clock = np.empty((Nsv, 2))
-        vel = np.empty((Nsv, 3))
-        i = 0
 
-        times = [sp3dt(ln)]
-
-        for ln in f:
+        for ln in chain((first_epoch,), f):
             if ln[0] == "*":
                 times.append(sp3dt(ln))
-                ecefs.append(ecef)
-                clocks.append(clock)
-                vels.append(vel)
-
-                ecef = np.empty((Nsv, 3))
-                clock = np.empty((Nsv, 2))  # clock and clock rate-of-change
-
-                vel = np.empty((Nsv, 3))
-                vel.fill(np.nan)  # may not always have velocity
-
-                i = 0
-                continue
-
-            if ln[0] == "P":
-                ecef[i, :] = (float(ln[4:18]), float(ln[18:32]), float(ln[32:46]))
-                clock[i, 0] = float(ln[46:60])
-                i += 1
-            elif ln[0] == "V":
-                vel[i - 1, :] = (float(ln[4:18]), float(ln[18:32]), float(ln[32:46]))
-                clock[i - 1, 1] = float(ln[46:60])
+                ecefs.append(np.full((Nsv, 3), np.nan))
+                clocks.append(np.full((Nsv, 2), np.nan))  # clock and clock rate-of-change
+                vels.append(np.full((Nsv, 3), np.nan))
+            elif ln[0] in ("P", "V"):
+                sv = ln[1:4].replace(" ", "")
+                if sv not in sv_index:
+                    raise ValueError(f"Satellite {sv} is not listed in the SP3 header")
+                i = sv_index[sv]
+                xyz = (float(ln[4:18]), float(ln[18:32]), float(ln[32:46]))
+                if ln[0] == "P":
+                    ecefs[-1][i, :] = xyz
+                    clocks[-1][i, 0] = float(ln[46:60])
+                else:
+                    vels[-1][i, :] = xyz
+                    clocks[-1][i, 1] = float(ln[46:60])
             elif ln.startswith(("EP", "EV")):
                 # let us know if you want these data types
                 pass
@@ -104,11 +96,6 @@ def load_sp3(fn: Path, outfn: Path | None) -> xarray.Dataset:
                 break
             else:
                 logging.info(f"unknown data {ln}")
-
-    # assemble the last time step
-    ecefs.append(ecef)
-    clocks.append(clock)
-    vels.append(vel)
 
     aclock = np.asarray(clocks)
 
