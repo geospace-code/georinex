@@ -94,7 +94,7 @@ def test_locs():
 
     pat = ["*o", "*O.rnx", "*O.rnx.gz", "*O.crx", "*O.crx.gz"]
 
-    flist = gr.globber(ir.files(f"{__package__}.data"), pat)
+    flist = gr.globber(ir.files(__package__) / "data", pat)
 
     locs = gg.get_locations(flist)
 
